@@ -1,0 +1,11 @@
+[Unit]
+Description=Check ISIP packet and SSH log rotation and expiry every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=1s
+Unit=isip-network-evidence-maintenance.service
+
+[Install]
+WantedBy=timers.target

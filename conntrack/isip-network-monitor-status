@@ -1,0 +1,452 @@
+#!/usr/bin/python3 -I
+#
+# file: monitoring-16-status.py
+# revision history:
+# 20261204 (NE): correct displayed ceiling; verify active and total limit fields.
+# 20261204 (NE): verify revised rotation headroom and one-minute timer.
+# 20261204 (NE): private, read-only monitoring status and disposable tests.
+# purpose: Summarize collector health and maintenance without printing client
+# addresses, event contents, arbitrary diagnostics or unknown JSON fields.
+# Installation creates only the status command; no service settings change.
+#
+# Import only standard libraries.
+import argparse
+import datetime
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+ROOT = Path('/var/log/isip-network-monitor')
+DEST = Path('/usr/local/sbin/isip-network-monitor-status')
+COLLECTOR = 'isip-network-monitor-collector.service'
+MAINTENANCE = 'isip-network-monitor-maintenance.service'
+TIMER = 'isip-network-monitor-maintenance.timer'
+BASES = ('connection-events.log', 'collector-health.log')
+COUNTERS = (
+    'input_event_lines', 'stored_events', 'stored_ipv4_events',
+    'stored_ipv6_events', 'outside_local_scope', 'outside_port_scope',
+    'oversized_input_lines', 'rejected_event_lines',
+    'events_dropped_storage_limit', 'health_records_not_stored',
+    'netlink_loss_notifications', 'observer_option_errors',
+    'observer_permission_errors', 'combined_observer_unexpected_exit',
+    'combined_observer_exit_code', 'combined_diagnostic_lines',
+)
+ERRORS = COUNTERS[6:]
+PROPERTIES = ('ActiveState', 'SubState', 'Result', 'ExecMainStatus',
+              'MainPID', 'NRestarts', 'ExecMainStartTimestampMonotonic')
+
+EXPECTED_FILES = (
+    ('/etc/isip-network-monitor/logrotate.conf',
+     '1038ea55100e1ff8766278bb854a1a0458a59aee8a020cc3b5f6f124b467f5ff', 0o600),
+    ('/usr/local/libexec/isip-network-monitor-maintenance.py',
+     '61786f7b8192c3e39d5ab460c4767f52fd4003cc61cf2bbb49cf412b729397a0', 0o700),
+    ('/usr/local/libexec/isip-network-monitor-collector.py',
+     '2d754e8a916c1153791c1f16e50cbea92a6eff13ba026504351d79a6f0b6d5e7', 0o700),
+    ('/etc/systemd/system/isip-network-monitor-collector.service',
+     '7070f5ee003096a976d7fa9170a7c097c04d5e187262e8c3d57210d1ab140063', 0o644),
+    ('/etc/systemd/system/isip-network-monitor-maintenance.timer',
+     '034e15445a37afa215115035af34a1e97d3517f6ab0007df83e54331f589f8c6', 0o644),
+)
+
+
+# Parse only the collector's explicit UTC timestamps.
+def utc_seconds(value):
+    if not isinstance(value, str) or len(value) > 40:
+        raise ValueError('timestamp format')
+    for form in ('%Y-%m-%dT%H:%M:%S.%fZ', '%Y-%m-%dT%H:%M:%SZ'):
+        try:
+            dt = datetime.datetime.strptime(value, form)
+            return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+        except ValueError:
+            pass
+    raise ValueError('timestamp format')
+
+
+# Refuse linked, shared or unexpectedly owned private monitoring objects.
+def private_open(path, uid=0, gid=0):
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != uid or info.st_gid != gid
+            or stat.S_IMODE(info.st_mode) != 0o600):
+        os.close(fd)
+        raise ValueError('private file metadata')
+    return fd
+
+
+# Inventory known log sizes without reading connection event contents.
+def inventory(root, uid=0, gid=0):
+    info = root.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid
+            or info.st_gid != gid or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError('private directory metadata')
+    sizes, total, archives = {}, 0, 0
+    for path in root.iterdir():
+        if not path.name.startswith(BASES):
+            continue
+        if path.name not in BASES and not any(
+                re.fullmatch(re.escape(base) + r'\.[1-9]\d*(?:\.gz)?', path.name)
+                for base in BASES):
+            raise ValueError('unrecognized log filename')
+        fd = private_open(path, uid, gid)
+        try:
+            size = os.fstat(fd).st_size
+        finally:
+            os.close(fd)
+        total += size
+        if path.name in BASES:
+            sizes[path.name] = size
+        else:
+            archives += 1
+    if set(sizes) != set(BASES):
+        raise ValueError('active logs missing')
+    return {'known_log_bytes': total, 'active_log_bytes': sizes,
+            'archive_files': archives, 'pruning_target_bytes': 384 * 1024 * 1024,
+            'collector_ceiling_bytes': 512 * 1024 * 1024,
+            'active_file_guard_bytes': 32 * 1024 * 1024}
+
+
+# Read bounded health data only, considering archive 1 across recent rotation.
+def health_records(root, uid=0, gid=0):
+    rows = []
+    for name in ('collector-health.log', 'collector-health.log.1',
+                 'collector-health.log.1.gz'):
+        path = root / name
+        try:
+            fd = private_open(path, uid, gid)
+        except FileNotFoundError:
+            continue
+        with os.fdopen(fd, 'rb') as stream:
+            if name.endswith('.gz'):
+                with gzip.GzipFile(fileobj=stream) as archive:
+                    data = archive.read(32 * 1024 * 1024 + 1)
+                if len(data) > 32 * 1024 * 1024:
+                    raise ValueError('health archive read limit')
+            else:
+                offset = max(0, os.fstat(stream.fileno()).st_size - 262144)
+                stream.seek(offset)
+                if offset:
+                    stream.readline()
+                data = stream.read(262144)
+        for line in data.splitlines():
+            if not line.strip():
+                continue
+            if len(line) > 4096:
+                raise ValueError('oversized health record')
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError('invalid health record')
+            rows.append(row)
+    return rows
+
+
+# Query fixed systemd properties, never forwarding arbitrary command output.
+def unit_state(unit):
+    result = subprocess.run(
+        ['systemctl', '--no-pager', 'show', unit,
+         '--property=' + ','.join(PROPERTIES)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
+    if result.returncode or len(result.stdout) > 16384:
+        raise ValueError('systemd query incomplete')
+    raw = dict(line.split('=', 1) for line in
+               result.stdout.decode('ascii').splitlines() if '=' in line)
+    return parse_unit(raw, unit)
+
+
+# Timer units do not expose process-only service properties.
+def parse_unit(raw, unit):
+    clean = {}
+    for key in PROPERTIES:
+        value = raw.get(key, '')
+        if unit == TIMER and key in ('ExecMainStatus', 'MainPID', 'NRestarts',
+                                     'ExecMainStartTimestampMonotonic'):
+            clean[key] = 0
+            continue
+        if key in ('ExecMainStatus', 'MainPID', 'NRestarts',
+                   'ExecMainStartTimestampMonotonic'):
+            if not re.fullmatch(r'\d{1,20}', value):
+                raise ValueError('systemd numeric property unavailable')
+            clean[key] = int(value)
+        else:
+            # Only explicit fixed tokens can appear in the report.
+            tokens = ('active', 'inactive', 'failed', 'activating',
+                      'deactivating', 'running', 'dead', 'exited', 'waiting',
+                      'auto-restart', 'start', 'stop', 'stop-sigterm',
+                      'success', 'exit-code', 'signal', 'timeout',
+                      'resources', 'start-limit-hit', 'oom-kill', 'core-dump')
+            clean[key] = value if value in tokens else 'unrecognized'
+    return clean
+
+
+# Evaluate evidence conservatively; active state alone never implies capture.
+def evaluate(units, rows, storage, now, monotonic):
+    issues = []
+    collector = units['collector']
+    if (collector['ActiveState'] != 'active'
+            or collector['SubState'] != 'running'
+            or not collector['MainPID']):
+        issues.append('collector_not_running')
+    if collector['Result'] != 'success':
+        issues.append('collector_result_requires_review')
+    start_mono = collector['ExecMainStartTimestampMonotonic'] / 1000000.0
+    if not 0 < start_mono <= monotonic:
+        issues.append('collector_start_time_unverified')
+    started = now - (monotonic - start_mono)
+    eligible = []
+    for row in rows:
+        if (row.get('schema') == 'isip-monitor-health-v1'
+                and row.get('event') == 'collector_heartbeat'
+                and row.get('mode') == 'continuous'):
+            stamp = utc_seconds(row.get('time_utc'))
+            if stamp >= started - 2:
+                eligible.append((stamp, row))
+    health = {'freshness_limit_seconds': 45,
+              'run_matching': 'wall-clock/monotonic estimate; not invocation ID'}
+    if not eligible:
+        issues.append('current_run_heartbeat_not_observed')
+    else:
+        stamp, row = max(eligible, key=lambda item: item[0])
+        age = now - stamp
+        health['age_seconds'] = round(age, 1)
+        if age < -2 or age > 45:
+            issues.append('heartbeat_stale_or_clock_inconsistent')
+        if row.get('scope') != 'local-destination-tcp' or row.get('port') is not None:
+            issues.append('unexpected_collection_scope')
+        counters = row.get('counters')
+        if not isinstance(counters, dict):
+            raise ValueError('invalid health counters')
+        clean = {}
+        for key in COUNTERS:
+            value = counters.get(key, 0)
+            if type(value) is not int or abs(value) > 10 ** 15:
+                raise ValueError('invalid health counter')
+            clean[key] = value
+        health['counters'] = clean
+        if (clean['stored_events'] != clean['stored_ipv4_events']
+                + clean['stored_ipv6_events']
+                or clean['input_event_lines'] != sum(clean[key] for key in
+                    ('stored_events', 'outside_local_scope',
+                     'outside_port_scope', 'rejected_event_lines',
+                     'events_dropped_storage_limit'))):
+            issues.append('health_counter_totals_inconsistent')
+        if any(clean[key] != 0 for key in ERRORS):
+            issues.append('current_run_loss_or_diagnostic_counters')
+        if any(key not in COUNTERS and value != 0
+               for key, value in counters.items()):
+            issues.append('unknown_nonzero_health_counters')
+    if units['timer']['ActiveState'] != 'active':
+        issues.append('maintenance_timer_not_active')
+    maintenance = units['maintenance']
+    if maintenance['Result'] != 'success' or maintenance['ExecMainStatus'] != 0:
+        issues.append('maintenance_failed')
+    last_mono = maintenance['ExecMainStartTimestampMonotonic'] / 1000000.0
+    last_age = monotonic - last_mono
+    if last_mono <= 0 or last_age < 0 or last_age > 300:
+        issues.append('maintenance_last_start_stale_or_unverified')
+    if storage['known_log_bytes'] >= storage['pruning_target_bytes']:
+        issues.append('storage_at_or_above_pruning_target')
+    if any(size >= 10 * 1024 * 1024
+           for size in storage['active_log_bytes'].values()):
+        issues.append('active_log_at_or_above_rotation_threshold')
+    return {'status': 'REVIEW' if issues else 'OBSERVED_HEALTHY',
+            'issues': issues, 'units': units, 'heartbeat': health,
+            'storage': storage,
+            'coverage_note': 'Current-run snapshot; not packet completeness or historical clearance. '
+                             'Counters reset at collector restart. Shutdown gaps remain possible.'}
+
+
+# Detect installed policy/source drift rather than assuming printed limits apply.
+def configuration_matches():
+    for path, expected, mode in EXPECTED_FILES:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_gid
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != mode):
+                return False
+            body = stream.read(128 * 1024 + 1)
+            if hashlib.sha256(body).hexdigest() != expected:
+                return False
+    return True
+
+
+# Coordinate inspection with rotation using a short, bounded shared lock.
+def status_report():
+    units = {key: unit_state(name) for key, name in
+             [('collector', COLLECTOR), ('maintenance', MAINTENANCE), ('timer', TIMER)]}
+    fd = private_open(ROOT / '.writer.lock')
+    try:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ValueError('inspection lock busy')
+                time.sleep(0.05)
+        storage = inventory(ROOT)
+        rows = health_records(ROOT)
+    finally:
+        os.close(fd)
+    report = evaluate(units, rows, storage, time.time(), time.monotonic())
+    matches = configuration_matches()
+    report['installed_monitoring_files_match'] = matches
+    if not matches:
+        report['issues'].append('installed_configuration_or_source_drift')
+        report['status'] = 'REVIEW'
+    return report
+
+
+# Exercise healthy/stale/reset/error paths and reject unsafe log objects.
+def self_test():
+    timer = parse_unit({'ActiveState': 'active', 'SubState': 'waiting',
+                        'Result': 'success'}, TIMER)
+    assert timer['MainPID'] == 0 and timer['SubState'] == 'waiting'
+    print('[PASS] Timer units require no service-only process properties')
+    now, mono = 1800000000.0, 1000.0
+    def unit(start):
+        return {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 1,
+                'Result': 'success', 'ExecMainStatus': 0, 'NRestarts': 1,
+                'ExecMainStartTimestampMonotonic': start * 1000000}
+    units = {'collector': unit(950), 'maintenance': unit(900), 'timer': unit(900)}
+    row = {'schema': 'isip-monitor-health-v1', 'event': 'collector_heartbeat',
+           'mode': 'continuous', 'scope': 'local-destination-tcp', 'port': None,
+           'time_utc': datetime.datetime.fromtimestamp(
+               now - 1, datetime.timezone.utc).isoformat().replace('+00:00', 'Z'),
+           'counters': {'input_event_lines': 2, 'stored_events': 2,
+                        'stored_ipv4_events': 2}, 'private_field': 'DO_NOT_PRINT'}
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix='isip-status-test.') as temporary:
+        root = Path(temporary)
+        for base in BASES:
+            (root / base).touch(mode=0o600)
+        with gzip.open(str(root / 'collector-health.log.1.gz'), 'wb') as archive:
+            archive.write((json.dumps(row) + '\n').encode())
+        rows = health_records(root, os.geteuid(), os.getegid())
+        storage = inventory(root, os.geteuid(), os.getegid())
+        assert storage['collector_ceiling_bytes'] == 512 * 1024 * 1024
+        assert storage['active_file_guard_bytes'] == 32 * 1024 * 1024
+        print('[PASS] Displayed total ceiling is 512 MiB and active guard is 32 MiB')
+        report = evaluate(units, rows, storage, now, mono)
+        assert report['status'] == 'OBSERVED_HEALTHY'
+        assert 'DO_NOT_PRINT' not in json.dumps(report)
+        assert 'heartbeat_stale_or_clock_inconsistent' in evaluate(
+            units, rows, storage, now + 100, mono + 100)['issues']
+        units['collector'] = unit(999.9)
+        row['time_utc'] = datetime.datetime.fromtimestamp(
+            now - 20, datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+        assert 'current_run_heartbeat_not_observed' in evaluate(
+            units, [row], storage, now, mono)['issues']
+        units['collector'] = unit(950)
+        row['counters']['netlink_loss_notifications'] = 1
+        assert 'current_run_loss_or_diagnostic_counters' in evaluate(
+            units, [row], storage, now, mono)['issues']
+        row['counters']['netlink_loss_notifications'] = 0
+        row['counters']['DO_NOT_PRINT'] = 1
+        report = evaluate(units, [row], storage, now, mono)
+        assert 'unknown_nonzero_health_counters' in report['issues']
+        assert 'DO_NOT_PRINT' not in json.dumps(report)
+        bad_units = json.loads(json.dumps(units))
+        bad_units['collector']['ActiveState'] = 'inactive'
+        bad_units['timer']['ActiveState'] = 'inactive'
+        bad_units['maintenance']['Result'] = 'exit-code'
+        issues = evaluate(bad_units, [row], storage, now, mono)['issues']
+        assert 'collector_not_running' in issues
+        assert 'maintenance_timer_not_active' in issues
+        assert 'maintenance_failed' in issues
+        full = dict(storage, known_log_bytes=512 * 1024 * 1024)
+        assert 'storage_at_or_above_pruning_target' in evaluate(
+            units, [row], full, now, mono)['issues']
+        row['counters']['stored_events'] = 10
+        assert 'health_counter_totals_inconsistent' in evaluate(
+            units, [row], storage, now, mono)['issues']
+        print('[PASS] Service/timer failure, storage pressure and counter consistency')
+        outside = root / 'untouched'
+        outside.write_bytes(b'untouched')
+        (root / 'connection-events.log.1.gz').symlink_to(outside)
+        try:
+            inventory(root, os.geteuid(), os.getegid())
+        except (OSError, ValueError):
+            pass
+        else:
+            raise AssertionError('symlink was accepted')
+        assert outside.read_bytes() == b'untouched'
+    print('[PASS] Healthy, stale, previous-run and diagnostic-counter cases')
+    print('[PASS] Rotation archive health lookup and output field allowlist')
+    print('[PASS] Unsafe log objects rejected; disposable tests only')
+
+
+# Install one command without replacing different content or starting services.
+def install():
+    body = Path(__file__).read_bytes()
+    for path in (Path('/'), Path('/usr'), Path('/usr/local'), DEST.parent):
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_gid
+                or stat.S_IMODE(info.st_mode) & 0o022):
+            raise ValueError('unsafe installation directory')
+    if DEST.exists() or DEST.is_symlink():
+        fd = os.open(str(DEST), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_gid
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o700
+                    or stream.read(len(body) + 1) != body):
+                raise ValueError('refusing to replace different installed command')
+        print('[PASS] Identical status command already installed')
+        return
+    fd = os.open(str(DEST), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            os.fchmod(stream.fileno(), 0o700)
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        DEST.unlink()
+        raise
+    print('[PASS] Status command installed; no services changed')
+
+
+# Print only a fixed, identifier-free error when evidence cannot be inspected.
+def main():
+    parser = argparse.ArgumentParser(description='Private monitoring status')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--self-test', action='store_true')
+    group.add_argument('--install', action='store_true')
+    args = parser.parse_args()
+    try:
+        if args.self_test:
+            self_test()
+            return 0
+        if os.geteuid() != 0:
+            raise ValueError('root needed for private status inspection')
+        if args.install:
+            self_test()
+            install()
+            return 0
+        report = status_report()
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report['status'] == 'OBSERVED_HEALTHY' else 1
+    except (OSError, ValueError, EOFError, zlib.error, subprocess.SubprocessError):
+        print(json.dumps({'status': 'UNVERIFIED',
+                          'reason': 'Inspection could not complete safely; '
+                                    'retry if maintenance is rotating logs.',
+                          'client_identifiers_printed': False}))
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+
+# end of file

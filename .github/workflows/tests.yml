@@ -1,0 +1,37 @@
+name: Offline tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ['3.9', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Disposable offline suite
+        run: python3 -I tests/run_tests.py
+  compatibility-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Python 3.6 syntax and shell example
+        run: |
+          python3 - <<'PY'
+          import ast
+          from pathlib import Path
+          for root in ('conntrack', 'evidence', 'tests'):
+              for path in Path(root).rglob('*'):
+                  if path.is_file() and (path.suffix == '.py' or path.name in ('isip-network-monitor-status', 'isip-network-monitor-incidents')):
+                      ast.parse(path.read_text(), filename=str(path), feature_version=(3, 6))
+          PY
+          bash -n integration/network-dispatch.sh.example

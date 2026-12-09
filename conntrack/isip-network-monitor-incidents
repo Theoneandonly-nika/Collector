@@ -1,0 +1,445 @@
+#!/usr/bin/python3 -I
+#
+# file: monitoring-18-incidents.py
+# revision history:
+# 20261204 (NE): summarize retained collector health across inferred runs.
+# purpose: Report historical monitoring loss/failure counters without exposing
+# client identifiers. Read-only operation; installation creates only this command.
+# Existing records have no invocation ID, so run boundaries remain inferred.
+#
+# Import only standard libraries.
+import argparse
+import collections
+import contextlib
+import datetime
+import fcntl
+import gzip
+import io
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+ROOT = Path('/var/log/isip-network-monitor')
+DEST = Path('/usr/local/sbin/isip-network-monitor-incidents')
+STATUS = Path('/usr/local/sbin/isip-network-monitor-status')
+EVENTS = ('collector_start', 'collector_heartbeat', 'collector_stop')
+FAILURES = (
+    'events_dropped_storage_limit', 'health_records_not_stored',
+    'netlink_loss_notifications', 'rejected_event_lines', 'oversized_input_lines',
+    'observer_option_errors', 'observer_permission_errors',
+    'combined_observer_unexpected_exit', 'combined_diagnostic_lines',
+)
+METRICS = ('input_event_lines', 'stored_events') + FAILURES
+MAX_EXPANDED = 64 * 1024 * 1024
+MAX_FILE = 32 * 1024 * 1024
+
+
+# Parse explicit UTC health times; never echo malformed input.
+def stamp(value):
+    if not isinstance(value, str) or len(value) > 40:
+        raise ValueError('invalid time')
+    for form in ('%Y-%m-%dT%H:%M:%S.%fZ', '%Y-%m-%dT%H:%M:%SZ'):
+        try:
+            return datetime.datetime.strptime(value, form).replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+        except ValueError:
+            pass
+    raise ValueError('invalid time')
+
+
+def utc(value):
+    return datetime.datetime.fromtimestamp(value, datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+# Select fixed health fields only. Ignore application events and unknown fields.
+def normalize(row):
+    if not isinstance(row, dict):
+        raise ValueError('invalid record')
+    if row.get('schema') != 'isip-monitor-health-v1':
+        raise ValueError('unknown schema')
+    if row.get('mode') != 'continuous':
+        return None
+    if row.get('event') not in EVENTS:
+        raise ValueError('unexpected health event')
+    counters = row.get('counters')
+    if not isinstance(counters, dict):
+        raise ValueError('invalid counters')
+    clean = {}
+    for key in METRICS:
+        value = counters.get(key, 0)
+        if type(value) is not int or not 0 <= value <= 10 ** 15:
+            raise ValueError('invalid counter')
+        clean[key] = value
+    known = set(METRICS) | {'stored_ipv4_events', 'stored_ipv6_events',
+                            'outside_local_scope', 'outside_port_scope',
+                            'combined_observer_exit_code'}
+    if any(key not in known and value != 0 for key, value in counters.items()):
+        raise ValueError('unknown nonzero counter')
+    return {'time': stamp(row.get('time_utc')), 'event': row['event'],
+            'counters': clean}
+
+
+# Remove repeated snapshots, infer runs and compute counter changes once per run.
+def summarize(records, cutoff, now):
+    unique = {}
+    for row in records:
+        key = (row['time'], row['event'], tuple(row['counters'][k] for k in METRICS))
+        unique[key] = row
+    order = {'collector_start': 0, 'collector_heartbeat': 1, 'collector_stop': 2}
+    rows = sorted(unique.values(), key=lambda r: (r['time'], order[r['event']]))
+    runs, current = [], None
+    gaps, resets = 0, 0
+    for row in rows:
+        if row['time'] > now + 2:
+            raise ValueError('future health timestamp')
+        reset = current is not None and any(
+            row['counters'][key] < current['maxima'][key] for key in METRICS)
+        if row['event'] == 'collector_start' or current is None or current['closed'] or reset:
+            if current is not None and not current['closed'] and row['time'] >= cutoff:
+                gaps += 1
+            if reset and row['event'] != 'collector_start' and row['time'] >= cutoff:
+                resets += 1
+            current = {'start_marker': row['event'] == 'collector_start',
+                       'first': row['time'], 'last': row['time'], 'closed': False,
+                       'maxima': dict.fromkeys(METRICS, 0),
+                       'baseline': dict.fromkeys(METRICS, 0),
+                       'inside': dict.fromkeys(METRICS, 0),
+                       'has_baseline': False, 'has_inside': False}
+            runs.append(current)
+        current['last'] = row['time']
+        for key in METRICS:
+            current['maxima'][key] = max(current['maxima'][key], row['counters'][key])
+        if row['time'] < cutoff:
+            current['has_baseline'] = True
+            current['baseline'] = dict(current['maxima'])
+        else:
+            current['has_inside'] = True
+            current['inside'] = dict(current['maxima'])
+        if row['event'] == 'collector_stop':
+            current['closed'] = True
+    totals = collections.Counter()
+    findings, uncertain = [], 0
+    for run in runs:
+        if not run['has_inside']:
+            continue
+        delta = {key: max(0, run['inside'][key] - run['baseline'][key]) for key in FAILURES}
+        totals.update(delta)
+        attribution = not run['has_baseline'] and not (
+            run['start_marker'] and run['first'] >= cutoff)
+        if attribution:
+            uncertain += 1
+        if any(delta.values()):
+            findings.append({'first_retained_record_utc': utc(run['first']),
+                             'last_retained_record_utc': utc(run['last']),
+                             'start_marker_retained': run['start_marker'],
+                             'stop_marker_retained': run['closed'],
+                             'error_counter_changes': delta,
+                             'window_attribution_uncertain': attribution})
+    result = {
+        'window_start_utc': utc(cutoff), 'window_end_utc': utc(now),
+        'continuous_health_records': len(rows),
+        'duplicate_records_ignored': len(records) - len(rows),
+        'inferred_runs_with_window_records': sum(r['has_inside'] for r in runs),
+        'runs_with_error_counters': len(findings),
+        'reported_error_counter_changes': dict(totals),
+        'new_run_without_retained_prior_stop': gaps,
+        'counter_resets_without_start_marker': resets,
+        'runs_with_uncertain_window_attribution': uncertain,
+        'latest_error_runs': findings[-20:],
+        'older_error_run_details_omitted': max(0, len(findings) - 20),
+        'earliest_retained_health_time_utc': utc(rows[0]['time']) if rows else None,
+        'latest_retained_health_time_utc': utc(rows[-1]['time']) if rows else None,
+    }
+    result['historical_status'] = ('HISTORICAL_FINDINGS' if findings or gaps or resets else
+                                   'NO_FINDINGS_IN_INSPECTED_HEALTH_RECORDS' if rows else
+                                   'NO_CONTINUOUS_HEALTH_EVIDENCE')
+    return result
+
+
+# Private logs may only be inspected by root; refuse unsafe filesystem objects.
+def private_open(path, uid=0, gid=0):
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_gid != gid
+            or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+        os.close(fd)
+        raise ValueError('unsafe private file')
+    return fd
+
+
+# Hold the writer lock only for metadata/open operations, never decompression.
+@contextlib.contextmanager
+def read_lock(root, uid=0, gid=0):
+    fd = private_open(root / '.writer.lock', uid, gid)
+    deadline = time.monotonic() + 2
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ValueError('rotation lock busy')
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
+# Bound inspection, avoid connection-event files, and expose coverage limits.
+def read_history(root, uid=0, gid=0):
+    info = root.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_gid != gid
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError('unsafe private directory')
+    coverage = collections.Counter()
+    with read_lock(root, uid, gid):
+        candidates = []
+        for path in root.iterdir():
+            if not re.fullmatch(r'collector-health\.log(?:\.[1-9]\d*(?:\.gz)?)?', path.name):
+                continue
+            fd = private_open(path, uid, gid)
+            try:
+                item = os.fstat(fd)
+                candidates.append((path, item.st_dev, item.st_ino, item.st_size))
+            finally:
+                os.close(fd)
+        if len(candidates) > 301:
+            raise ValueError('unexpected archive count')
+    coverage['candidate_health_files'] = len(candidates)
+    rows, expanded = [], 0
+    deadline = time.monotonic() + 20
+    for path, device, inode, size in candidates:
+        if expanded >= MAX_EXPANDED or time.monotonic() >= deadline:
+            coverage['inspection_budget_reached'] += 1
+            break
+        try:
+            with read_lock(root, uid, gid):
+                fd = private_open(path, uid, gid)
+                info = os.fstat(fd)
+                if (info.st_dev, info.st_ino) != (device, inode):
+                    os.close(fd)
+                    coverage['files_changed_during_inspection'] += 1
+                    continue
+            with os.fdopen(fd, 'rb') as stream:
+                if size > MAX_FILE:
+                    coverage['oversized_files_skipped'] += 1
+                    continue
+                raw = stream.read(size)
+            remaining = min(MAX_FILE, MAX_EXPANDED - expanded)
+            if path.name.endswith('.gz'):
+                with gzip.GzipFile(fileobj=io.BytesIO(raw)) as archive:
+                    data = archive.read(remaining + 1)
+            else:
+                data = raw
+            if len(data) > remaining:
+                coverage['inspection_budget_reached'] += 1
+                break
+            expanded += len(data)
+            coverage['health_files_read'] += 1
+            for line in data.splitlines():
+                if time.monotonic() >= deadline or len(rows) >= 250000:
+                    coverage['inspection_budget_reached'] += 1
+                    break
+                if len(line) > 4096:
+                    coverage['invalid_health_records'] += 1
+                    continue
+                if not line.strip():
+                    continue
+                try:
+                    row = normalize(json.loads(line))
+                    if row is None:
+                        coverage['noncontinuous_records_excluded'] += 1
+                    else:
+                        rows.append(row)
+                except (ValueError, UnicodeError, RecursionError):
+                    coverage['invalid_health_records'] += 1
+            if coverage['inspection_budget_reached']:
+                break
+        except (OSError, ValueError, EOFError, zlib.error):
+            coverage['unread_or_changed_health_files'] += 1
+    coverage['expanded_bytes_inspected'] = expanded
+    complete = (coverage['health_files_read'] == len(candidates)
+                and not any(coverage[key] for key in
+                            ('inspection_budget_reached', 'oversized_files_skipped',
+                             'invalid_health_records', 'files_changed_during_inspection',
+                             'unread_or_changed_health_files')))
+    return rows, dict(coverage), complete
+
+
+# Report current status separately; it cannot erase retained historical findings.
+def current_status():
+    info = STATUS.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_gid
+            or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o700):
+        return 'UNVERIFIED'
+    result = subprocess.run([str(STATUS)], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=35)
+    if result.returncode not in (0, 1, 2) or len(result.stdout) > 65536:
+        return 'UNVERIFIED'
+    row = json.loads(result.stdout)
+    value = row.get('status')
+    return value if value in ('OBSERVED_HEALTHY', 'REVIEW', 'UNVERIFIED') else 'UNVERIFIED'
+
+
+# Use fixture snapshots to ensure cumulative counters are not added repeatedly.
+def self_test():
+    def row(second, event, dropped=0, count=0):
+        return normalize({'schema': 'isip-monitor-health-v1', 'mode': 'continuous',
+                          'event': event, 'time_utc': utc(1800000000 + second),
+                          'counters': {'events_dropped_storage_limit': dropped,
+                                       'input_event_lines': count,
+                                       'stored_events': max(0, count - dropped)},
+                          'private_field': 'DO_NOT_PRINT'})
+    records = [row(0, 'collector_start'), row(1, 'collector_heartbeat', 1, 10),
+               row(2, 'collector_stop', 1, 11), row(3, 'collector_start'),
+               row(4, 'collector_stop', 1, 1), row(5, 'collector_start'),
+               row(6, 'collector_stop', 1, 1), row(7, 'collector_start'),
+               row(8, 'collector_heartbeat', 0, 20)]
+    records.append(records[1])
+    report = summarize(records, 1799999999, 1800000010)
+    assert report['reported_error_counter_changes']['events_dropped_storage_limit'] == 3
+    assert report['runs_with_error_counters'] == 3
+    assert report['duplicate_records_ignored'] == 1
+    assert 'DO_NOT_PRINT' not in json.dumps(report)
+    assert report['historical_status'] == 'HISTORICAL_FINDINGS'
+    window = summarize(records, 1800000002.5, 1800000010)
+    assert window['reported_error_counter_changes']['events_dropped_storage_limit'] == 2
+    gaps = summarize([row(0, 'collector_start'), row(1, 'collector_heartbeat', 0, 10),
+                      row(2, 'collector_start'), row(3, 'collector_heartbeat', 0, 1)],
+                     1799999999, 1800000010)
+    assert gaps['new_run_without_retained_prior_stop'] == 1
+    reset = summarize([row(1, 'collector_heartbeat', 1, 10),
+                       row(2, 'collector_heartbeat', 0, 1)], 1799999999, 1800000010)
+    assert reset['counter_resets_without_start_marker'] == 1
+    assert reset['runs_with_uncertain_window_attribution'] == 2
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix='isip-incidents-test.') as temporary:
+        root = Path(temporary)
+        (root / '.writer.lock').touch(mode=0o600)
+        body = ''.join(json.dumps({'schema': 'isip-monitor-health-v1',
+                                  'mode': 'continuous', 'event': r['event'],
+                                  'time_utc': utc(r['time']), 'counters': r['counters']}) + '\n'
+                       for r in records).encode()
+        (root / 'collector-health.log').write_bytes(body)
+        with gzip.open(str(root / 'collector-health.log.1.gz'), 'wb') as stream:
+            stream.write(body)
+        # The incident command must never read application connection records.
+        (root / 'connection-events.log').write_text('NOT_JSON_PRIVATE_CONTENT')
+        loaded, coverage, complete = read_history(root, os.geteuid(), os.getegid())
+        assert complete and coverage['health_files_read'] == 2
+        result = summarize(loaded, 1799999999, 1800000010)
+        assert result['reported_error_counter_changes']['events_dropped_storage_limit'] == 3
+        assert 'PRIVATE_CONTENT' not in json.dumps(result)
+        with (root / 'collector-health.log').open('ab') as stream:
+            stream.write(b'not a valid health record\n')
+        loaded, coverage, complete = read_history(root, os.geteuid(), os.getegid())
+        assert not complete and coverage['invalid_health_records'] == 1
+        outside = root / 'untouched'
+        outside.write_bytes(b'unchanged')
+        (root / 'collector-health.log.2.gz').symlink_to(outside)
+        try:
+            read_history(root, os.geteuid(), os.getegid())
+        except (OSError, ValueError):
+            pass
+        else:
+            raise AssertionError('symlink accepted')
+        assert outside.read_bytes() == b'unchanged'
+    print('[PASS] Three loss incidents remain visible after a healthy restart')
+    print('[PASS] Cumulative/duplicate snapshots counted once; window baseline respected')
+    print('[PASS] Missing-stop/reset uncertainty and compressed health archives')
+    print('[PASS] Fixed output fields; connection-event contents are not read')
+    print('[PASS] Invalid records mark coverage incomplete; symlinks rejected')
+    print('[PASS] Disposable tests only; no production changes')
+
+
+# Create one administrator command without overwriting different content.
+def install():
+    body = Path(__file__).read_bytes()
+    for path in (Path('/'), Path('/usr'), Path('/usr/local'), DEST.parent):
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_gid
+                or stat.S_IMODE(info.st_mode) & 0o022):
+            raise ValueError('unsafe installation directory')
+    if DEST.exists() or DEST.is_symlink():
+        fd = os.open(str(DEST), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_gid
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o700
+                    or stream.read(len(body) + 1) != body):
+                raise ValueError('refusing to replace different command')
+        print('[PASS] Identical incident command already installed')
+        return
+    fd = os.open(str(DEST), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            os.fchmod(stream.fileno(), 0o700)
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        DEST.unlink()
+        raise
+    print('[PASS] Incident command installed; no collector or service changes')
+
+
+# Keep failure output generic and identifier-free.
+def main():
+    parser = argparse.ArgumentParser(description='Retained monitoring incident evidence')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--self-test', action='store_true')
+    group.add_argument('--install', action='store_true')
+    parser.add_argument('--hours', type=int, default=24)
+    args = parser.parse_args()
+    if not 1 <= args.hours <= 168:
+        parser.error('hours must be 1 through 168')
+    try:
+        if args.self_test:
+            self_test()
+            return 0
+        if os.geteuid() != 0:
+            raise ValueError('private history requires sudo')
+        if args.install:
+            self_test()
+            install()
+            return 0
+        rows, coverage, complete = read_history(ROOT)
+        now = time.time()
+        report = summarize(rows, now - args.hours * 3600, now)
+        report['current_status'] = current_status()
+        report['coverage'] = coverage
+        report['all_candidate_health_files_inspected'] = complete
+        report['limitations'] = [
+            'Retained health snapshots only; no packet, SSH or journal reconstruction.',
+            'Runs inferred from start/stop markers and counter resets; no invocation IDs.',
+            'Counter totals are observed reports, not a count of all missed traffic.',
+            'Missing snapshots, forced shutdowns and restart gaps can hide further loss.',
+            'A missing stop may be deliberate; it is not automatically an outage.',
+            'Event times between snapshots and across clock changes are uncertain.',
+            'Current health does not clear historical findings; no incidents are acknowledged or deleted.'
+        ]
+        if not complete:
+            report['coverage_status'] = 'INCOMPLETE'
+        else:
+            report['coverage_status'] = 'CANDIDATE_HEALTH_FILES_INSPECTED_NOT_FULL_EVENT_COVERAGE'
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 1 if report['historical_status'] != 'NO_FINDINGS_IN_INSPECTED_HEALTH_RECORDS' or not complete else 0
+    except (OSError, ValueError, EOFError, zlib.error, subprocess.SubprocessError, RecursionError):
+        print(json.dumps({'historical_status': 'UNVERIFIED',
+                          'reason': 'Retained health inspection could not complete safely.',
+                          'client_identifiers_printed': False}))
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+
+# end of file

@@ -1,0 +1,42 @@
+# file: isip-network-monitor-collector.service
+# revision history:
+# 20261204 (NE): supervised host TCP metadata collector; systemd 239 target.
+[Unit]
+Description=ISIP local TCP connection metadata collector
+After=network.target isip-network-monitor-maintenance.service
+Wants=isip-network-monitor-maintenance.timer
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/isip-network-monitor-collector.py --continuous --all-tcp
+Restart=on-failure
+RestartSec=30
+KillMode=mixed
+TimeoutStopSec=15
+SendSIGKILL=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+ReadWritePaths=/var/log/isip-network-monitor
+LimitCORE=0
+TasksMax=16
+MemoryMax=128M
+Nice=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+# end of file

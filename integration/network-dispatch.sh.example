@@ -1,0 +1,10 @@
+# Example only. Insert an equivalent dispatch into your trusted administration
+# script after its command is parsed. Do not replace a live WAF entry point.
+# This manages observers; it does not send SSH through the web proxy.
+case "${1:-}" in
+    network)
+        shift
+        exec /usr/bin/python3 -I \
+            /usr/local/libexec/isip-network-evidence/control.py "$@"
+        ;;
+esac

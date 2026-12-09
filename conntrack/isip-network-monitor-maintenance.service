@@ -1,0 +1,21 @@
+[Unit]
+Description=ISIP connection log rotation and archive maintenance
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/isip-network-monitor-maintenance.py --run
+TimeoutStartSec=40
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadWritePaths=/var/log/isip-network-monitor /var/lib/isip-network-monitor
+StandardOutput=journal
+StandardError=journal

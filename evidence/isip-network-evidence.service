@@ -1,0 +1,37 @@
+[Unit]
+Description=ISIP packet control-header and SSH outcome evidence
+Wants=isip-network-monitor-collector.service isip-network-evidence-maintenance.timer
+After=network.target isip-network-monitor-collector.service isip-network-evidence-maintenance.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/isip-network-evidence/evidence.py
+Restart=on-failure
+RestartSec=30
+KillMode=mixed
+TimeoutStopSec=60
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_KILL CAP_SETUID CAP_SETGID
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6 AF_PACKET
+ReadWritePaths=/var/log/isip-network-evidence
+LimitCORE=0
+MemoryMax=128M
+TasksMax=16
+Nice=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
