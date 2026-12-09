@@ -117,5 +117,5 @@ and any appropriate privacy notice. No browser popup or consent mechanism is
 implemented by this repository.
 
 See [privacy and coverage](docs/PRIVACY_AND_LIMITS.md), [operations](docs/OPERATIONS.md)
-and [architecture](docs/ARCHITECTURE.md). Known capture losses are kept as findings;
-this repository does not claim lossless collection or automated fault attribution.
+and [architecture](docs/ARCHITECTURE.md). Known capture losses are kept as findings.
+This repository does not claim lossless collection or automated fault attribution.
