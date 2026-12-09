@@ -1,7 +1,7 @@
 {
   ".github/workflows/tests.yml": "50e9ff44207df1c00baaa8e1bb29c05e46202a6db35adb7ad538206764c9b323",
   ".gitignore": "a63c25b38058d2d9a7868941d8f1fd192a39e731292c55ead30072aeb250a984",
-  "README.md": "e123c8b66322ce405cd0421ba4978bccd79081e9b31bf33b3afae2f1b4ae819f",
+  "README.md": "ccc54383f7171c564cd59abcbab6daac14a66e924b6419c8f1054e1a2880c7da",
   "conntrack/collector-lifecycle-test.py": "eb78f1ba13ce5326dad8da06eb0656313fbacf287d81b88f7147c7c495b38fce",
   "conntrack/isip-network-monitor-collector.py": "2d754e8a916c1153791c1f16e50cbea92a6eff13ba026504351d79a6f0b6d5e7",
   "conntrack/isip-network-monitor-collector.service": "7070f5ee003096a976d7fa9170a7c097c04d5e187262e8c3d57210d1ab140063",
@@ -28,5 +28,6 @@
   "evidence/tests.py": "5bd1e15627d5b4c2a01f8afdcd617e22029b9644a3ad2176751de2b8516f682e",
   "integration/network-dispatch.sh.example": "0010f5ba07b5f2ac44fa510c88155291eeae98b5c413f77eb13227166fe573b3",
   "tests/query_tests.py": "cf7caeae62aab8f1c2eba94540905711e8a7db349c5acc1cffccf5ae2d788fb4",
-  "tests/run_tests.py": "2c6475601d62cdb27844884b82f314dbdd702550cc3a45b4037d0f311ab8620b"
+  "tests/run_tests.py": "2c6475601d62cdb27844884b82f314dbdd702550cc3a45b4037d0f311ab8620b",
+  "assets/banner.svg": "43e336b32c3ed828e6197c71007e6d5fc786f5843266c66f099515b8b52c9904"
 }

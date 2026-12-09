@@ -1,4 +1,10 @@
-# Collector
+![Collector](assets/banner.svg)
+
+![Python: standard library](https://img.shields.io/badge/Python-standard%20library-3776AB?style=flat-square&logo=python&logoColor=white) ![Platform: Linux](https://img.shields.io/badge/Platform-Linux-242938?style=flat-square&logo=linux&logoColor=white) ![Evidence: TCP + SSH](https://img.shields.io/badge/Evidence-TCP%20%2B%20SSH-2a8c71?style=flat-square)
+
+**[Quick start](#quick-start-offline-tests)** · **[Commands](#operator-commands)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Operations](docs/OPERATIONS.md)**
+
+---
 
 Linux TCP connection metadata and SSH outcome monitoring, with private logs,
 bounded retention, health reporting and archive-aware peer lookups.
@@ -25,7 +31,7 @@ The packet observer covers TCP ports on local addresses, including inbound and
 outbound control packets. SSH continues through sshd. Integrating the commands
 with a WAF toolkit does not put SSH behind an HTTP reverse proxy.
 
-## Project layout
+## Repository map
 
 - `conntrack/`: supervised collector, maintenance, status, historical incidents,
   service definitions and lifecycle/rotation regression tests.
